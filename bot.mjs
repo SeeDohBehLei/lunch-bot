@@ -1,0 +1,199 @@
+// Lunch Spinner Telegram bot — long polling, no dependencies (Node 18+)
+// Env: BOT_TOKEN, SHEET_CSV_URL, ALLOWED_IDS (comma-separated user/group IDs; blank = anyone),
+//      RUN_MINUTES (stop after N minutes; 0 = run forever)
+// Sheet columns: A Name | B Area | C Cuisine | D Weight | E Active | F Maps
+
+const TOKEN = process.env.BOT_TOKEN;
+const SHEET_CSV_URL = process.env.SHEET_CSV_URL;
+const ALLOWED = (process.env.ALLOWED_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+const RUN_MINUTES = Number(process.env.RUN_MINUTES || 0);
+const AVOID_LAST = 3;
+
+if (!TOKEN || !SHEET_CSV_URL) {
+  console.error('Missing BOT_TOKEN or SHEET_CSV_URL');
+  process.exit(1);
+}
+
+const API = `https://api.telegram.org/bot${TOKEN}`;
+const BTN = { SPIN: '🎰 Spin', CUISINE: '🍜 By Cuisine', AREA: '📍 By Area', LIST: '📋 All Places' };
+const MENU = {
+  keyboard: [[{ text: BTN.SPIN }], [{ text: BTN.CUISINE }, { text: BTN.AREA }], [{ text: BTN.LIST }]],
+  resize_keyboard: true,
+  is_persistent: true,
+  input_field_placeholder: 'Hungry? Tap Spin 🎰',
+};
+
+const recent = [];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- Telegram ----------
+async function tg(method, payload = {}) {
+  const res = await fetch(`${API}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const json = await res.json();
+  if (!json.ok && method !== 'getUpdates') console.error(method, json.description);
+  return json;
+}
+const send = (chat_id, text, extra = {}) => tg('sendMessage', { chat_id, text, ...extra });
+
+// ---------- Sheet ----------
+function parseCsv(text) {
+  const rows = [];
+  let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      else if (ch === '"') q = false;
+      else cell += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ',') { row.push(cell); cell = ''; }
+    else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+    else if (ch !== '\r') cell += ch;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+async function getPlaces() {
+  const res = await fetch(SHEET_CSV_URL, { redirect: 'follow' });
+  const rows = parseCsv(await res.text());
+  rows.shift(); // header
+  return rows
+    .filter(r => (r[0] || '').trim() && String(r[4] || '').trim().toUpperCase() !== 'FALSE')
+    .map(r => ({
+      name: r[0].trim(),
+      area: (r[1] || '').trim(),
+      cuisine: (r[2] || '').trim(),
+      weight: Number(r[3]) || 1,
+      maps: (r[5] || '').trim(),
+    }));
+}
+
+function weightedPick(arr) {
+  const total = arr.reduce((s, p) => s + p.weight, 0);
+  let r = Math.random() * total;
+  for (const p of arr) if ((r -= p.weight) <= 0) return p;
+  return arr[arr.length - 1];
+}
+
+// ---------- Actions ----------
+async function spin(chatId, filter) {
+  let places = await getPlaces();
+  if (filter) {
+    const v = filter.value.toLowerCase();
+    places = places.filter(p => (p[filter.field] || '').toLowerCase().startsWith(v));
+  }
+  if (!places.length) return send(chatId, 'Nothing matches 🤷', { reply_markup: MENU });
+
+  const fresh = places.filter(p => !recent.includes(p.name));
+  const pool = fresh.length ? fresh : places;
+
+  const m = await send(chatId, '🎰 Spinning…');
+  const msgId = m.result.message_id;
+  for (let i = 0; i < 5; i++) {
+    const r = pool[Math.floor(Math.random() * pool.length)];
+    await tg('editMessageText', { chat_id: chatId, message_id: msgId, text: `🎰 ${r.name}…` });
+    await sleep(300 + i * 120);
+  }
+
+  const pick = weightedPick(pool);
+  recent.unshift(pick.name);
+  recent.length = Math.min(recent.length, AVOID_LAST);
+
+  const text = [`🎉 *${pick.name}*`, pick.cuisine && `🍜 ${pick.cuisine}`, pick.area && `📍 ${pick.area}`]
+    .filter(Boolean).join('\n');
+  const again = filter ? `s|${filter.field}|${filter.value}`.slice(0, 64) : 's';
+  const kb = { inline_keyboard: [[{ text: '🎰 Spin again', callback_data: again }]] };
+  if (pick.maps) kb.inline_keyboard.unshift([{ text: '🗺 Open Maps', url: pick.maps }]);
+
+  await tg('editMessageText', { chat_id: chatId, message_id: msgId, text, parse_mode: 'Markdown', reply_markup: kb });
+}
+
+async function pickFilter(chatId, field) {
+  const values = [...new Set((await getPlaces()).map(p => p[field]).filter(Boolean))].sort();
+  if (!values.length) return send(chatId, `No ${field} set in the sheet yet.`, { reply_markup: MENU });
+  const btns = values.map(v => ({ text: v, callback_data: `s|${field}|${v}`.slice(0, 64) }));
+  const rows = [];
+  for (let i = 0; i < btns.length; i += 2) rows.push(btns.slice(i, i + 2));
+  rows.push([{ text: '🎲 Anything', callback_data: 's' }]);
+  await send(chatId, field === 'cuisine' ? '🍜 What are you craving?' : '📍 Where are you?', {
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function list(chatId) {
+  const places = await getPlaces();
+  if (!places.length) return send(chatId, 'No places yet. Add rows to the sheet.', { reply_markup: MENU });
+  const text = places.map(p => {
+    const meta = [p.cuisine, p.area].filter(Boolean).join(' · ');
+    return `• ${p.name}${meta ? ' — ' + meta : ''}`;
+  }).join('\n');
+  await send(chatId, `📋 ${places.length} places\n\n${text}`, { reply_markup: MENU });
+}
+
+// ---------- Router ----------
+async function handle(u) {
+  const cb = u.callback_query;
+  const msg = u.message || cb?.message;
+  if (!msg) return;
+  const from = u.message ? u.message.from : cb.from;
+  const chatId = msg.chat.id;
+  const text = (u.message?.text || '').trim();
+  const cmd = text.split('@')[0].toLowerCase();
+
+  if (cmd === '/id') return send(chatId, `Chat ID: ${chatId}\nYour user ID: ${from.id}`);
+  if (ALLOWED.length && !ALLOWED.includes(String(from.id)) && !ALLOWED.includes(String(chatId))) return;
+
+  if (cb) {
+    await tg('answerCallbackQuery', { callback_query_id: cb.id });
+    const [action, field, value] = cb.data.split('|');
+    if (action === 's') await spin(chatId, field ? { field, value } : null);
+    return;
+  }
+
+  switch (text) {
+    case BTN.SPIN: return spin(chatId, null);
+    case BTN.CUISINE: return pickFilter(chatId, 'cuisine');
+    case BTN.AREA: return pickFilter(chatId, 'area');
+    case BTN.LIST: return list(chatId);
+  }
+  if (msg.chat.type === 'private' || cmd === '/start' || cmd === '/lunch') {
+    await send(chatId, '🍽 *Lunch Spinner*\nCan\'t decide? Tap a button below.', {
+      parse_mode: 'Markdown', reply_markup: MENU,
+    });
+  }
+}
+
+// ---------- Main loop ----------
+async function main() {
+  await tg('deleteWebhook', { drop_pending_updates: true }); // polling needs no webhook
+  await tg('setMyCommands', { commands: [
+    { command: 'lunch', description: 'Show the lunch menu' },
+    { command: 'id', description: 'Show chat ID' },
+  ]});
+
+  const stopAt = RUN_MINUTES > 0 ? Date.now() + RUN_MINUTES * 60_000 : Infinity;
+  let offset = 0;
+  console.log(`Bot running${RUN_MINUTES ? ` for ${RUN_MINUTES} min` : ''}…`);
+
+  while (Date.now() < stopAt) {
+    try {
+      const res = await tg('getUpdates', { offset, timeout: 50, allowed_updates: ['message', 'callback_query'] });
+      if (!res.ok) { console.error('getUpdates:', res.description); await sleep(5000); continue; }
+      for (const u of res.result) {
+        offset = u.update_id + 1;
+        handle(u).catch(err => console.error('handle error:', err));
+      }
+    } catch (err) {
+      console.error('poll error:', err.message);
+      await sleep(5000);
+    }
+  }
+  console.log('Time window over, exiting.');
+}
+
+main();
