@@ -27,15 +27,24 @@ const recent = [];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- Telegram ----------
-async function tg(method, payload = {}) {
-  const res = await fetch(`${API}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const json = await res.json();
-  if (!json.ok && method !== 'getUpdates') console.error(method, json.description);
-  return json;
+// Retries network blips (ECONNRESET etc.) up to 5 times
+async function tg(method, payload = {}, tries = 5) {
+  for (let i = 1; ; i++) {
+    try {
+      const res = await fetch(`${API}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!json.ok && method !== 'getUpdates') console.error(method, json.description);
+      return json;
+    } catch (err) {
+      console.error(`${method} network error (try ${i}/${tries}):`, err.cause?.code || err.message);
+      if (i >= tries) return { ok: false, description: err.message };
+      await sleep(2000 * i);
+    }
+  }
 }
 const send = (chat_id, text, extra = {}) => tg('sendMessage', { chat_id, text, ...extra });
 
@@ -93,6 +102,7 @@ async function spin(chatId, filter) {
   const pool = fresh.length ? fresh : places;
 
   const m = await send(chatId, '🎰 Spinning…');
+  if (!m.ok) return;
   const msgId = m.result.message_id;
   for (let i = 0; i < 5; i++) {
     const r = pool[Math.floor(Math.random() * pool.length)];
