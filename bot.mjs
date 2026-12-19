@@ -82,6 +82,25 @@ async function getPlaces() {
     }));
 }
 
+// Escape for parse_mode HTML (names with _ * [ & < > no longer break messages)
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// Telegram callback_data max is 64 BYTES (Chinese/emoji take 3-4 bytes each)
+function cbData(str) {
+  const enc = new TextEncoder();
+  while (enc.encode(str).length > 64) str = str.slice(0, -1);
+  return str;
+}
+
+// Accept "maps.app.goo.gl/xx" or full URLs; return null if unusable
+function fixUrl(u) {
+  if (!u) return null;
+  u = u.trim().split(/\s+/).find(t => /^(https?:\/\/)?[\w-]+(\.[\w-]+)+/.test(t)) || '';
+  if (!u) return null;
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  try { return new URL(u).href; } catch { return null; }
+}
+
 function weightedPick(arr) {
   const total = arr.reduce((s, p) => s + p.weight, 0);
   let r = Math.random() * total;
@@ -114,19 +133,28 @@ async function spin(chatId, filter) {
   recent.unshift(pick.name);
   recent.length = Math.min(recent.length, AVOID_LAST);
 
-  const text = [`🎉 *${pick.name}*`, pick.cuisine && `🍜 ${pick.cuisine}`, pick.area && `📍 ${pick.area}`]
+  const text = [`🎉 <b>${esc(pick.name)}</b>`, pick.cuisine && `🍜 ${esc(pick.cuisine)}`, pick.area && `📍 ${esc(pick.area)}`]
     .filter(Boolean).join('\n');
-  const again = filter ? `s|${filter.field}|${filter.value}`.slice(0, 64) : 's';
+  const again = filter ? cbData(`s|${filter.field}|${filter.value}`) : 's';
   const kb = { inline_keyboard: [[{ text: '🎰 Spin again', callback_data: again }]] };
-  if (pick.maps) kb.inline_keyboard.unshift([{ text: '🗺 Open Maps', url: pick.maps }]);
+  const url = fixUrl(pick.maps);
+  if (url) kb.inline_keyboard.unshift([{ text: '🗺 Open Maps', url }]);
 
-  await tg('editMessageText', { chat_id: chatId, message_id: msgId, text, parse_mode: 'Markdown', reply_markup: kb });
+  const res = await tg('editMessageText', { chat_id: chatId, message_id: msgId, text, parse_mode: 'HTML', reply_markup: kb });
+  if (!res.ok) {
+    // Fallback: plain text, no Maps button — the result always shows
+    await tg('editMessageText', {
+      chat_id: chatId, message_id: msgId,
+      text: `🎉 ${pick.name}` + (url ? `\n🗺 ${url}` : ''),
+      reply_markup: { inline_keyboard: [[{ text: '🎰 Spin again', callback_data: again }]] },
+    });
+  }
 }
 
 async function pickFilter(chatId, field) {
   const values = [...new Set((await getPlaces()).map(p => p[field]).filter(Boolean))].sort();
   if (!values.length) return send(chatId, `No ${field} set in the sheet yet.`, { reply_markup: MENU });
-  const btns = values.map(v => ({ text: v, callback_data: `s|${field}|${v}`.slice(0, 64) }));
+  const btns = values.map(v => ({ text: v, callback_data: cbData(`s|${field}|${v}`) }));
   const rows = [];
   for (let i = 0; i < btns.length; i += 2) rows.push(btns.slice(i, i + 2));
   rows.push([{ text: '🎲 Anything', callback_data: 's' }]);
