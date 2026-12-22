@@ -67,19 +67,60 @@ function parseCsv(text) {
   return rows;
 }
 
+// Columns are matched by HEADER NAME (any order, any missing, extra columns ignored).
+// Order matters: maps is checked before area so "Google Maps" never becomes area.
+const COLS = {
+  maps:    /map|link|url/i,
+  name:    /name|restaurant|place|shop|kedai|nama|店/i,
+  area:    /area|location|kawasan|where|地区/i,
+  cuisine: /cuisine|type|food|category|makanan|菜/i,
+  weight:  /weight|chance/i,
+  active:  /active|enable|show|on$/i,
+};
+const OFF = new Set(['FALSE', 'NO', 'N', '0', 'OFF', 'X', '✗', '❌']);
+
 async function getPlaces() {
-  const res = await fetch(SHEET_CSV_URL, { redirect: 'follow' });
-  const rows = parseCsv(await res.text());
-  rows.shift(); // header
-  return rows
-    .filter(r => (r[0] || '').trim() && String(r[4] || '').trim().toUpperCase() !== 'FALSE')
-    .map(r => ({
-      name: r[0].trim(),
-      area: (r[1] || '').trim(),
-      cuisine: (r[2] || '').trim(),
-      weight: Number(r[3]) || 1,
-      maps: (r[5] || '').trim(),
-    }));
+  const sep = SHEET_CSV_URL.includes('?') ? '&' : '?';
+  const res = await fetch(`${SHEET_CSV_URL}${sep}_=${Date.now()}`, { redirect: 'follow' }); // bust cache
+  const body = await res.text();
+  if (!res.ok || /^\s*<(!doctype|html)/i.test(body)) {
+    throw new Error(`Can't read the sheet (HTTP ${res.status}). Is it still published as CSV?`);
+  }
+
+  // Trim cells, drop fully empty rows (deleted/cleared rows are fine)
+  const rows = parseCsv(body).map(r => r.map(c => c.trim())).filter(r => r.some(Boolean));
+  if (!rows.length) return [];
+
+  // Find the header row (first row with a "name"-like cell); map columns by header text
+  const hIdx = rows.findIndex(r => r.some(c => COLS.name.test(c)));
+  const col = {};
+  if (hIdx >= 0) {
+    rows[hIdx].forEach((h, i) => {
+      if (!h) return;
+      const key = Object.keys(COLS).find(k => col[k] === undefined && COLS[k].test(h));
+      if (key) col[key] = i;
+    });
+  } else {
+    Object.assign(col, { name: 0, area: 1, cuisine: 2, weight: 3, active: 4, maps: 5 }); // no header: old layout
+  }
+  const data = hIdx >= 0 ? rows.slice(hIdx + 1) : rows;
+  const get = (r, k) => (col[k] === undefined ? '' : r[col[k]] || '');
+
+  const places = data
+    .filter(r => get(r, 'name') && !OFF.has(get(r, 'active').toUpperCase()))
+    .map(r => {
+      const w = parseFloat(get(r, 'weight'));
+      return {
+        name: get(r, 'name'),
+        area: get(r, 'area'),
+        cuisine: get(r, 'cuisine'),
+        weight: Number.isFinite(w) && w >= 0 ? w : 1,
+        maps: get(r, 'maps'),
+      };
+    });
+  // If every weight is 0, treat all as equal
+  if (places.length && places.every(p => p.weight === 0)) places.forEach(p => (p.weight = 1));
+  return places.filter(p => p.weight > 0);
 }
 
 // Escape for parse_mode HTML (names with _ * [ & < > no longer break messages)
@@ -175,6 +216,16 @@ async function list(chatId) {
 
 // ---------- Router ----------
 async function handle(u) {
+  const chatId = (u.message || u.callback_query?.message)?.chat.id;
+  try {
+    await route(u);
+  } catch (err) {
+    console.error('handle error:', err);
+    if (chatId) await send(chatId, `⚠️ ${err.message}`);
+  }
+}
+
+async function route(u) {
   const cb = u.callback_query;
   const msg = u.message || cb?.message;
   if (!msg) return;
