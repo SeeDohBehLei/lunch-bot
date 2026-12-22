@@ -161,14 +161,14 @@ async function spin(chatId, filter) {
   const fresh = places.filter(p => !recent.includes(p.name));
   const pool = fresh.length ? fresh : places;
 
-  const m = await send(chatId, '🎰 Spinning…');
+  const m = await send(chatId, '🎰 Spinning');
   if (!m.ok) return;
   const msgId = m.result.message_id;
-  for (let i = 0; i < 5; i++) {
-    const r = pool[Math.floor(Math.random() * pool.length)];
-    await tg('editMessageText', { chat_id: chatId, message_id: msgId, text: `🎰 ${r.name}…` });
-    await sleep(300 + i * 120);
+  for (const frame of ['🎰 Spinning.', '🎰 Spinning..', '🎰 Spinning...']) {
+    await sleep(600);
+    await tg('editMessageText', { chat_id: chatId, message_id: msgId, text: frame });
   }
+  await sleep(600);
 
   const pick = weightedPick(pool);
   recent.unshift(pick.name);
